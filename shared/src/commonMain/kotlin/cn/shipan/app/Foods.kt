@@ -194,6 +194,174 @@ private fun mergedLookup(history: List<Day>): Pair<Map<String, Dish>, Regex> {
     return merged to Regex("""(?:$amount\s*(?:的)?)?($allNames)""", RegexOption.IGNORE_CASE)
 }
 
+private fun buildFood(dish: Dish, number: String, unit: String): Food? {
+    if (dish.food.grams == 0.0) {
+        val weightUnit = unit.lowercase() in setOf("克", "g", "毫升", "ml", "公斤", "千克", "kg", "斤", "两", "勺")
+        val count = if (weightUnit) 1.0 else countOf(number)
+        if (count <= 0 || count > 1000) return null
+        return dish.food.copy(
+            values = dish.food.values.map { it?.times(count) },
+            source = "历史记录 · 份量待核对"
+        )
+    }
+    val grams = estimatedGrams(dish, number, unit)
+    if (grams <= 0 || grams > 100000) return null
+    if (dish.history) return dish.food.scaled(grams).copy(source = "历史记录 · 份量待核对")
+    val uncertainty = when (dish.food.name) {
+        "奶茶", "拿铁", "酸奶" -> "份量、糖量"
+        "番茄炒蛋", "清炒时蔬", "西兰花", "红烧肉", "宫保鸡丁", "麻婆豆腐",
+        "鱼香肉丝", "蛋炒饭", "牛肉面" -> "份量、用油"
+        else -> "份量"
+    }
+    return dish.food.scaled(grams).copy(source = "本地估算 · " + uncertainty + "待核对")
+}
+
+data class FuzzyMatch(val query: String, val candidates: List<Food>)
+data class ParseOutcome(val exact: List<Food>, val fuzzy: List<FuzzyMatch> = emptyList())
+
+private val clauseSplit = Regex("""[，,、；;。！？!?\n\r\t/|+]+""")
+private val connectorSplit = Regex("""还有|以及|再加|再来|加上|配上|和|与""")
+private val leadingFiller = Regex("""^(?:(?:中午|早上|晚上|早餐|午餐|晚餐|早饭|午饭|晚饭|加餐|今天|刚才|刚刚|又|还|再)?(?:吃了|喝了|吃|喝|点了个|点了|来个|来了|还有|以及|再加|再来|加上|配上|和|与|的))+""")
+private val leadingAmount = Regex("""^$amount\s*(?:的)?\s*(.+)$""", RegexOption.IGNORE_CASE)
+private val trailingAmount = Regex("""^(.+?)\s*$amount$""", RegexOption.IGNORE_CASE)
+private val fuzzyStopWords = setOf(
+    "了", "的", "地", "得", "吧", "啊", "呢", "吗", "和", "与", "加", "配",
+    "个", "份", "碗", "杯", "盒", "盘", "根", "片", "块", "袋", "瓶", "颗", "只", "勺",
+    "吃", "喝", "一", "二", "两", "三", "四", "五", "半", "还", "再", "又", "就", "很", "太", "少", "多",
+    "克", "斤", "千克", "公斤", "毫升", "g", "ml", "kg", "kcal", "kj"
+)
+
+private fun extractQueryAndPortion(raw: String): Triple<String, String, String> {
+    var s = raw.trim().replace(leadingFiller, "").trim()
+    var number = ""
+    var unit = ""
+    leadingAmount.matchEntire(s)?.let { m ->
+        number = m.groupValues[1]; unit = m.groupValues[2]; s = m.groupValues[3].trim()
+    } ?: trailingAmount.matchEntire(s)?.let { m ->
+        s = m.groupValues[1].trim(); number = m.groupValues[2]; unit = m.groupValues[3]
+    }
+    s = s.replace(leadingFiller, "").trim { it.isWhitespace() || it in "的了:：-—()（）[]【】" }
+    return Triple(s, number, unit)
+}
+
+internal fun fuzzyScore(query: String, candidate: String): Double {
+    val q = query.lowercase()
+    val c = candidate.lowercase()
+    if (q.isEmpty() || c.isEmpty()) return 0.0
+    if (q == c) return 1.0
+    if (c.startsWith(q)) return 0.90 + 0.08 * (q.length.toDouble() / c.length)
+    if (q in c) return 0.78 + 0.10 * (q.length.toDouble() / c.length)
+    if (q.length == 1) return 0.0
+    if (c.length >= 2 && c in q) return 0.72 + 0.10 * (c.length.toDouble() / q.length)
+    var qi = 0
+    for (ch in c) if (qi < q.length && ch == q[qi]) qi++
+    if (qi == q.length) return 0.58 + 0.14 * (q.length.toDouble() / c.length)
+    if (c.length < 2) return 0.0
+    val counts = mutableMapOf<Char, Int>()
+    for (ch in c) counts[ch] = (counts[ch] ?: 0) + 1
+    var common = 0
+    for (ch in q) {
+        val left = counts[ch] ?: 0
+        if (left > 0) { common++; counts[ch] = left - 1 }
+    }
+    val recall = common.toDouble() / q.length
+    if (common < 2 || recall < 0.6) return 0.0
+    val score = 0.45 * recall + 0.20 * (common.toDouble() / c.length)
+    return if (score >= 0.40) score else 0.0
+}
+
+private fun rankCandidates(query: String, number: String, unit: String, lookup: Map<String, Dish>, limit: Int): List<Food> {
+    if (query.isBlank() || query.lowercase() in fuzzyStopWords || query.all { it.isDigit() || it == '.' }) return emptyList()
+    val distinctDishes = lookup.values.distinctBy { it.food.name.lowercase() }
+    return distinctDishes.mapNotNull { dish ->
+        val score = dish.aliases.maxOf { fuzzyScore(query, it) }
+        if (score <= 0.0) null else dish to (score + if (dish.history) 0.03 else 0.0)
+    }.sortedByDescending { it.second }.take(limit).mapNotNull { (dish, _) ->
+        buildFood(dish, number, unit)
+    }
+}
+
+/** Quick inline suggestions for the trailing clause currently being typed. */
+fun suggestFoods(input: String, history: List<Day> = emptyList(), limit: Int = 5): List<Food> {
+    if (input.isBlank() || '\n' in input || labelMarker.containsMatchIn(input)) return emptyList()
+    val tail = input.split(clauseSplit).lastOrNull()?.trim().orEmpty()
+    if (tail.isEmpty() || tail.length > 24) return emptyList()
+    val (query, number, unit) = extractQueryAndPortion(tail)
+    val (lookup, _) = mergedLookup(history)
+    return rankCandidates(query, number, unit, lookup, limit)
+}
+
+internal fun dropLastClause(input: String): String {
+    val lastSep = clauseSplit.findAll(input).lastOrNull() ?: return ""
+    return input.substring(0, lastSep.range.first).trimEnd()
+}
+
+/** Offline matching returning exact matches plus fuzzy candidates for unmatched fragments. */
+fun parseFoodsWithFuzzy(text: String, history: List<Day> = emptyList()): ParseOutcome {
+    parseNutritionLabel(text)?.let { return ParseOutcome(listOf(it)) }
+    val (lookup, regex) = mergedLookup(history)
+    val exact = mutableListOf<Food>()
+    val fuzzy = mutableListOf<FuzzyMatch>()
+
+    fun matchFragment(fragment: String) {
+        val trimmed = fragment.trim()
+        if (trimmed.isEmpty()) return
+        val (q, n, u) = extractQueryAndPortion(trimmed)
+        val direct = rankCandidates(q, n, u, lookup, 6)
+        if (direct.isNotEmpty()) {
+            fuzzy += FuzzyMatch(trimmed, direct)
+            return
+        }
+        val parts = trimmed.split(connectorSplit).map { it.trim() }.filter { it.isNotEmpty() }
+        if (parts.size > 1) {
+            for (part in parts) {
+                val (pq, pn, pu) = extractQueryAndPortion(part)
+                val hits = rankCandidates(pq, pn, pu, lookup, 6)
+                if (hits.isNotEmpty()) fuzzy += FuzzyMatch(part, hits)
+            }
+        }
+    }
+
+    for (rawClause in text.split(clauseSplit)) {
+        val clause = rawClause.trim()
+        if (clause.isEmpty()) continue
+        val matches = regex.findAll(clause).toList()
+        val (wholeQuery, wholeNum, wholeUnit) = extractQueryAndPortion(clause)
+        if (matches.size == 1 && wholeQuery.length >= 2 && wholeQuery.lowercase() !in lookup) {
+            val matchedName = matches[0].groupValues[3]
+            val betterLonger = lookup.values.any { dish ->
+                dish.aliases.any { it.length > matchedName.length && fuzzyScore(wholeQuery, it) >= 0.65 }
+            }
+            if (betterLonger) {
+                val candidates = rankCandidates(wholeQuery, wholeNum, wholeUnit, lookup, 6)
+                if (candidates.isNotEmpty()) {
+                    fuzzy += FuzzyMatch(clause, candidates)
+                    continue
+                }
+            }
+        }
+        var cursor = 0
+        matches.forEachIndexed { index, match ->
+            val (number, unit, name) = match.destructured
+            val dish = lookup.getValue(name.lowercase())
+            val next = matches.getOrNull(index + 1)?.range?.first ?: clause.length
+            val suffix = afterName.find(clause.substring(match.range.last + 1, next))
+            val parsedNumber = suffix?.groupValues?.get(1) ?: number
+            val parsedUnit = suffix?.groupValues?.get(2) ?: unit
+            val end = suffix?.let { match.range.last + 1 + it.range.last + 1 } ?: (match.range.last + 1)
+            if (match.range.first > cursor) {
+                clause.substring(cursor, match.range.first).split(Regex("\\s+")).forEach(::matchFragment)
+            }
+            buildFood(dish, parsedNumber, parsedUnit)?.let { exact += it }
+            cursor = end
+        }
+        if (cursor < clause.length) {
+            clause.substring(cursor).split(Regex("\\s+")).forEach(::matchFragment)
+        }
+    }
+    return ParseOutcome(exact, fuzzy)
+}
+
 /** Offline matching: nutrition facts tables first, then built-in + historical foods. Longest match wins. */
 fun parseFoods(text: String, history: List<Day> = emptyList()): List<Food> {
     parseNutritionLabel(text)?.let { return listOf(it) }
@@ -207,25 +375,7 @@ fun parseFoods(text: String, history: List<Day> = emptyList()): List<Food> {
         val suffix = afterName.find(text.substring(match.range.last + 1, next))
         val parsedNumber = suffix?.groupValues?.get(1) ?: number
         val parsedUnit = suffix?.groupValues?.get(2) ?: unit
-        if (dish.food.grams == 0.0) {
-            val weightUnit = parsedUnit.lowercase() in setOf("克", "g", "毫升", "ml", "公斤", "千克", "kg", "斤", "两", "勺")
-            val count = if (weightUnit) 1.0 else countOf(parsedNumber)
-            if (count <= 0 || count > 1000) return@mapIndexedNotNull null
-            return@mapIndexedNotNull dish.food.copy(
-                values = dish.food.values.map { it?.times(count) },
-                source = "历史记录 · 份量待核对"
-            )
-        }
-        val grams = estimatedGrams(dish, parsedNumber, parsedUnit)
-        if (grams <= 0 || grams > 100000) return@mapIndexedNotNull null
-        if (dish.history) return@mapIndexedNotNull dish.food.scaled(grams).copy(source = "历史记录 · 份量待核对")
-        val uncertainty = when (dish.food.name) {
-            "奶茶", "拿铁", "酸奶" -> "份量、糖量"
-            "番茄炒蛋", "清炒时蔬", "西兰花", "红烧肉", "宫保鸡丁", "麻婆豆腐",
-            "鱼香肉丝", "蛋炒饭", "牛肉面" -> "份量、用油"
-            else -> "份量"
-        }
-        dish.food.scaled(grams).copy(source = "本地估算 · " + uncertainty + "待核对")
+        buildFood(dish, parsedNumber, parsedUnit)
     }
 }
 

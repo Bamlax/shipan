@@ -1,8 +1,15 @@
 package cn.shipan.app
 
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.runtime.*
 import kotlinx.coroutines.*
 import kotlinx.serialization.*
+
+internal fun isLightTheme(mode: Int, systemDark: Boolean) = when (mode) {
+    1 -> true
+    2 -> false
+    else -> !systemDark
+}
 
 private class Preferences(private val host: Platform) {
     fun getInt(key: String, fallback: Int) = host.preference(key)?.toIntOrNull() ?: fallback
@@ -57,7 +64,8 @@ class MarketModel(val platform: Platform, private val scope: CoroutineScope) {
         private set
     var demo by mutableStateOf(initialized && prefs.getBoolean("demo",false))
         private set
-    var light by mutableStateOf(prefs.getBoolean("paperTheme3",false))
+    var themeMode by mutableIntStateOf(prefs.getInt("themeMode",0).coerceIn(0,2))
+    val light @Composable get() = isLightTheme(themeMode, isSystemInDarkTheme())
     var endpoint by mutableStateOf(prefs.getString("url","").orEmpty())
     var favorites by mutableStateOf(prefs.getString("stars","01").orEmpty())
     var days by mutableStateOf(emptyList<Day>())
@@ -76,7 +84,7 @@ class MarketModel(val platform: Platform, private val scope: CoroutineScope) {
     fun day(date:LocalDate=selected)=days.find { it.date==date } ?: Day(date,planFor(date))
     fun settings() {
         prefs.set("demo",demo)
-        prefs.set("paperTheme3",light)
+        prefs.set("themeMode",themeMode)
         prefs.set("defaultIndex",defaultIndex)
         prefs.set("defaultPeriod",defaultPeriod)
         prefs.set("maMask",maMask)

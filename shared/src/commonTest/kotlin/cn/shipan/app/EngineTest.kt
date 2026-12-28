@@ -292,6 +292,51 @@ class EngineTest {
         assertEquals(8.5, reordered.values[3]!!, 1e-8)
     }
 
+    @Test fun fuzzyRecognitionFindsPartialHistoryAndPreservesPortions() {
+        val history = listOf(Day(date.minusDays(1), plan, listOf(
+            Meal(0, listOf(
+                Food("瑞幸生椰拿铁", 400.0, listOf(220.0, 4.0, 26.0, 11.0), "手填"),
+                Food("无糖燕麦奶", 250.0, listOf(125.0, 3.0, 18.8, 3.8), "手填"),
+                Food("山姆烤鸡腿", 150.0, listOf(270.0, 30.0, 3.0, 15.0), "DeepSeek 估算")
+            ))
+        )))
+
+        // Exact + fuzzy in one sentence: 米饭 is exact, 半杯生椰拿铁 and 200g烤鸡 become fuzzy choices with scaled grams.
+        val mixed = parseFoodsWithFuzzy("一碗米饭、半杯生椰拿铁、200g烤鸡", history)
+        assertEquals(listOf("米饭"), mixed.exact.map { it.name })
+        assertEquals(2, mixed.fuzzy.size)
+        assertEquals("瑞幸生椰拿铁", mixed.fuzzy[0].candidates.first().name)
+        assertEquals(200.0, mixed.fuzzy[0].candidates.first().grams, 1e-8)
+        assertEquals("山姆烤鸡腿", mixed.fuzzy[1].candidates.first().name)
+        assertEquals(200.0, mixed.fuzzy[1].candidates.first().grams, 1e-8)
+
+        // Typo tolerance & subsequence match.
+        val typo = parseFoodsWithFuzzy("山姆考鸡腿", history)
+        assertTrue(typo.exact.isEmpty())
+        assertEquals("山姆烤鸡腿", typo.fuzzy.single().candidates.first().name)
+
+        // Longer history match is not chopped by shorter built-in alias ("燕麦" inside "燕麦奶").
+        val oat = parseFoodsWithFuzzy("燕麦奶", history)
+        assertTrue(oat.exact.isEmpty())
+        assertEquals("无糖燕麦奶", oat.fuzzy.single().candidates.first().name)
+
+        // Inline suggestions & clause dropping.
+        assertEquals("瑞幸生椰拿铁", suggestFoods("一碗米饭、生椰", history).first().name)
+        assertEquals("一碗米饭", dropLastClause("一碗米饭、生椰"))
+        assertEquals("", dropLastClause("生椰"))
+
+        // Noise words do not trigger bogus fuzzy matches.
+        val noise = parseFoodsWithFuzzy("未识别的菜", history)
+        assertTrue(noise.exact.isEmpty() && noise.fuzzy.isEmpty())
+    }
+
+    @Test fun themeModeFollowsSystemOrManualOverride() {
+        assertTrue(isLightTheme(0, systemDark = false))
+        assertFalse(isLightTheme(0, systemDark = true))
+        assertTrue(isLightTheme(1, systemDark = true))
+        assertFalse(isLightTheme(2, systemDark = false))
+    }
+
     @Test fun demoIsReproducibleAndComputedFromFoodRecords() {
         val days = demoDays(date)
         assertEquals(days, demoDays(date))

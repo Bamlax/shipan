@@ -52,11 +52,12 @@ import kotlinx.coroutines.*
         Spacer(Modifier.height(12.dp))
         Line()
         Head("看盘偏好")
-        Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically) {
-            Text("浅色模式",fontSize=14.sp,modifier=Modifier.weight(1f))
-            Switch(vm.light,{vm.light=it;vm.settings()})
-            Spacer(Modifier.width(24.dp))
-            Text("MACD",fontSize=14.sp,modifier=Modifier.padding(end=10.dp))
+        Note("外观模式",Modifier.padding(vertical=6.dp))
+        Tabs(listOf("跟随系统","浅色","深色"),vm.themeMode) {
+            vm.themeMode=it;vm.settings()
+        }
+        Row(Modifier.fillMaxWidth().padding(top=4.dp),verticalAlignment=Alignment.CenterVertically) {
+            Text("MACD",fontSize=14.sp,modifier=Modifier.weight(1f))
             Switch(vm.showMacd,{vm.showMacd=it;vm.settings()})
         }
         Note("默认指数",Modifier.padding(vertical=6.dp))

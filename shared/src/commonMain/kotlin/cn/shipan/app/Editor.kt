@@ -62,7 +62,7 @@ private val draftSaver = Saver<List<Meal>, String>(
     restore = { codec.decodeFromString<List<Meal>>(it) }
 )
 
-private enum class Sheet { Manual, Catalog, Reuse, Delete, Skip, Photo, SendText }
+private enum class Sheet { Manual, Catalog, Reuse, Delete, Skip, Photo, SendText, Fuzzy }
 
 @Composable
 fun Editor(day: Day, history: List<Day>, initialSlot: Int?, vm: MarketModel, idea: Meal?,
@@ -109,6 +109,7 @@ fun Editor(day: Day, history: List<Day>, initialSlot: Int?, vm: MarketModel, ide
     var question by remember { mutableIntStateOf(-1) }
     var input by rememberSaveable { mutableStateOf("") }
     var photo by remember { mutableStateOf<MealInput.Photo?>(null) }
+    var fuzzyMatches by remember { mutableStateOf<List<FuzzyMatch>>(emptyList()) }
     var busy by remember { mutableStateOf(false) }
     var message by remember { mutableStateOf("") }
 
@@ -162,6 +163,41 @@ fun Editor(day: Day, history: List<Day>, initialSlot: Int?, vm: MarketModel, ide
                 throw e
             } catch (e: Exception) {
                 message = aiError(e)+" 已保留输入，可重试或手填。"
+            } finally {
+                busy = false
+            }
+        }
+    }
+    fun recognizeLocal() {
+        val raw = input
+        focus.clearFocus()
+        busy = true
+        sheet = null
+        message = ""
+        scope.launch {
+            try {
+                val outcome = withContext(Dispatchers.Default) { parseFoodsWithFuzzy(raw, history) }
+                if (outcome.exact.isEmpty() && outcome.fuzzy.isEmpty()) {
+                    message = "没有识别出食物。可换个说法，或保留原文手填。"
+                } else if (outcome.exact.size + draft.foods.size > 500) {
+                    message = "每餐最多 500 项，已保留输入。请减少识别内容。"
+                } else {
+                    if (outcome.exact.isNotEmpty()) addItems(outcome.exact)
+                    input = ""
+                    if (outcome.fuzzy.isNotEmpty()) {
+                        fuzzyMatches = outcome.fuzzy
+                        sheet = Sheet.Fuzzy
+                        message = if (outcome.exact.isNotEmpty())
+                            "原文「$raw」\n已加入 ${outcome.exact.size} 项，另有 ${outcome.fuzzy.size} 项模糊匹配待选。"
+                        else "原文「$raw」\n找到模糊匹配，请选择对应食物。"
+                    } else {
+                        message = "原文「$raw」\n已加入 ${outcome.exact.size} 项，请对照原文补上未识别的食物。"
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                message = "本机识别失败，已保留输入。"
             } finally {
                 busy = false
             }
@@ -232,6 +268,27 @@ fun Editor(day: Day, history: List<Day>, initialSlot: Int?, vm: MarketModel, ide
                     OutlinedTextField(value = input, onValueChange = { input = it.take(2000) },
                         enabled = !busy, modifier = Modifier.fillMaxWidth(), shape = corner, maxLines = 4,
                         placeholder = { Text("一碗米饭、番茄炒蛋和半杯奶茶", fontSize = 14.sp) })
+                    val quickPicks = remember(input, history) { suggestFoods(input, history, 5) }
+                    if (!busy && quickPicks.isNotEmpty()) {
+                        Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            quickPicks.forEach { food ->
+                                Row(Modifier.clip(RoundedCornerShape(8.dp))
+                                    .background(accent.copy(alpha = 0.10f))
+                                    .border(1.dp, accent.copy(alpha = 0.28f), RoundedCornerShape(8.dp))
+                                    .clickable {
+                                        addItems(listOf(food))
+                                        input = dropLastClause(input)
+                                        message = "已加入「${food.name}」，可点条目微调份量。"
+                                    }.padding(horizontal = 10.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    Text("＋${food.name}", fontSize = 12.sp, color = accent, fontWeight = FontWeight.Medium)
+                                    Text(portion(food), fontSize = 11.sp, color = muted, fontFamily = FontFamily.Monospace)
+                                }
+                            }
+                        }
+                    }
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                         TextButton(enabled = !busy, onClick = { launchChooser(5) }) { Text("语音") }
                         Spacer(Modifier.weight(1f))
@@ -240,7 +297,7 @@ fun Editor(day: Day, history: List<Day>, initialSlot: Int?, vm: MarketModel, ide
                                 onClick = { sheet = Sheet.SendText }) { Text(if(vm.connected) "DeepSeek 识别" else "在线识别") }
                         }
                         FilledTonalButton(enabled = !busy && input.isNotBlank(),
-                            onClick = { recognize(MealInput.Text(input), LocalRecognizer(history)) }) { Text("本机识别") }
+                            onClick = ::recognizeLocal) { Text("本机识别") }
                     }
                     if(remote==null) Hint("本机识别支持食物库、历史记录和营养成分表文字；在「我的」填 DeepSeek Key 可识图。")
                     if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
@@ -355,8 +412,54 @@ fun Editor(day: Day, history: List<Day>, initialSlot: Int?, vm: MarketModel, ide
                 },
                 dismissButton = { TextButton(onClick = { photo = null; close() }) { Text("取消") } })
         }
+        Sheet.Fuzzy -> if (fuzzyMatches.isNotEmpty()) {
+            FuzzyPicker(fuzzyMatches, pick = { idx, food ->
+                addItems(listOf(food))
+                val next = fuzzyMatches.filterIndexed { i, _ -> i != idx }
+                fuzzyMatches = next
+                if (next.isEmpty()) sheet = null
+            }, skip = { idx ->
+                val next = fuzzyMatches.filterIndexed { i, _ -> i != idx }
+                fuzzyMatches = next
+                if (next.isEmpty()) sheet = null
+            }, dismiss = { fuzzyMatches = emptyList(); sheet = null })
+        }
         null -> Unit
     }
+}
+
+@Composable
+private fun FuzzyPicker(matches: List<FuzzyMatch>, pick: (Int, Food) -> Unit, skip: (Int) -> Unit, dismiss: () -> Unit) {
+    AlertDialog(onDismissRequest = dismiss,
+        title = { Text("选择匹配食物") },
+        text = {
+            Column(Modifier.heightIn(max = 410.dp).verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Hint("点选对应食物立即加入草稿，份量已按输入换算。")
+                matches.forEachIndexed { idx, match ->
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Text("「${match.query}」", color = accent, fontWeight = FontWeight.Bold,
+                            fontSize = 13.sp, modifier = Modifier.weight(1f))
+                        if (matches.size > 1) TextButton(onClick = { skip(idx) }) { Text("跳过", color = muted, fontSize = 12.sp) }
+                    }
+                    match.candidates.forEach { food ->
+                        val tag = if (food.source.startsWith("历史记录")) "历史" else "食物库"
+                        Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp))
+                            .clickable { pick(idx, food) }.padding(vertical = 8.dp, horizontal = 4.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                Text(food.name, color = ink, fontWeight = FontWeight.Medium, modifier = Modifier.weight(1f))
+                                Text(tag, color = accent, fontSize = 11.sp, modifier = Modifier.padding(end = 8.dp))
+                                Text(portion(food), color = accent, fontFamily = FontFamily.Monospace, fontSize = 13.sp)
+                            }
+                            Hint(food.summary())
+                        }
+                        HorizontalDivider(color = grid)
+                    }
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = dismiss) { Text(if (matches.size == 1) "取消" else "完成") } })
 }
 
 @Composable

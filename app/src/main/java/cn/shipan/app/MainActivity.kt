@@ -83,10 +83,11 @@ class MainActivity : ComponentActivity() {
         host.activity=this
         setContent {
             val vm=host.model
+            val light=vm.light
             SideEffect {
                 WindowCompat.getInsetsController(window,window.decorView).apply {
                     isAppearanceLightStatusBars=false
-                    isAppearanceLightNavigationBars=vm.light
+                    isAppearanceLightNavigationBars=light
                 }
             }
             Shipan(vm)
@@ -109,7 +110,7 @@ class AndroidHost(private val app:Application): AndroidViewModel(app), Platform 
     override fun setPreference(key:String,value:String) {
         val editor=prefs.edit()
         when(key) {
-            "defaultIndex","defaultPeriod","maMask","sex","activity" -> editor.putInt(key,value.toInt())
+            "defaultIndex","defaultPeriod","maMask","sex","activity","themeMode" -> editor.putInt(key,value.toInt())
             "demo","paperTheme3","macd","profileReady","annualSim","averageView" -> editor.putBoolean(key,value.toBoolean())
             else -> editor.putString(key,value)
         }
